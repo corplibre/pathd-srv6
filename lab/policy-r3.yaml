@@ -1,0 +1,14 @@
+# r3 向け explicit ポリシー（T2 用、r2 と対）— Pola v1.4.0 公式例の形式に準拠
+# 投入想定: pola sr-policy add -f policy-r3.yaml --no-sid-validate
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:100::3"
+  headend: "fd00:100::3"
+  endpoint: "fd00:100::12"
+  name: trial-r3-end
+  color: 100
+  candidatePath:
+    explicit:
+      segmentList:
+        - sid: "5f00:1:3:1::"
+          localAddr: "fd00:100::3"

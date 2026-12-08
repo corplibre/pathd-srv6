@@ -1,0 +1,84 @@
+# PCEP 試行 lab（Docker Compose 版）— Mac Colima profile "pcep" 上で実行
+# Containerlab の代替。単一 L2 セグメント = docker bridge ネットワーク srv6net。
+# 計画書: ~/workspace/pathd-srv6/trial-plan.md
+services:
+  pola:
+    image: ghcr.io/nttcom/pola:latest-debug
+    container_name: pcep-pola
+    entrypoint: ["polad", "-f", "/pola/polad.yaml"]
+    volumes:
+      - ./polad.yaml:/pola/polad.yaml:ro
+      - ./policy-r2.yaml:/pola/policy-r2.yaml:ro
+      - ./policy-r2-v2.yaml:/pola/policy-r2-v2.yaml:ro
+      - ./policy-r3.yaml:/pola/policy-r3.yaml:ro
+    networks:
+      srv6net:
+        ipv6_address: fd00:100::254
+
+  r1:
+    image: debian:bookworm
+    container_name: pcep-r1
+    privileged: true
+    volumes:
+      - ./node-setup-docker.sh:/node-setup-docker.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup-docker.sh", "r1", "5f00:1:1::/48"]
+    networks:
+      srv6net:
+        ipv6_address: fd00:100::1
+
+  r2:
+    image: debian:bookworm
+    container_name: pcep-r2
+    privileged: true
+    volumes:
+      - ./node-setup-docker.sh:/node-setup-docker.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup-docker.sh", "r2", "5f00:1:2::/48"]
+    networks:
+      srv6net:
+        ipv6_address: fd00:100::2
+
+  r3:
+    image: debian:bookworm
+    container_name: pcep-r3
+    privileged: true
+    volumes:
+      - ./node-setup-docker.sh:/node-setup-docker.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup-docker.sh", "r3", "5f00:1:3::/48"]
+    networks:
+      srv6net:
+        ipv6_address: fd00:100::3
+
+  h1:
+    image: debian:bookworm
+    container_name: pcep-h1
+    privileged: true
+    volumes:
+      - ./host-setup-docker.sh:/host-setup-docker.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/host-setup-docker.sh"]
+    networks:
+      srv6net:
+        ipv6_address: fd00:100::11
+
+  h2:
+    image: debian:bookworm
+    container_name: pcep-h2
+    privileged: true
+    volumes:
+      - ./host-setup-docker.sh:/host-setup-docker.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/host-setup-docker.sh"]
+    networks:
+      srv6net:
+        ipv6_address: fd00:100::12
+
+networks:
+  srv6net:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:100::/64
+          gateway: fd00:100::100

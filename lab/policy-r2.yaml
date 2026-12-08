@@ -1,0 +1,14 @@
+# r2 向け explicit ポリシー（T2 用）— Pola v1.4.0 公式例の形式に準拠 (headend/endpoint/localAddr 付き)
+# 投入想定: pola sr-policy add -f policy-r2.yaml --no-sid-validate
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:100::2"
+  headend: "fd00:100::2"
+  endpoint: "fd00:100::3"
+  name: trial-r2-end
+  color: 100
+  candidatePath:
+    explicit:
+      segmentList:
+        - sid: "5f00:1:2:1::"
+          localAddr: "fd00:100::2"

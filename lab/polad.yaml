@@ -1,0 +1,15 @@
+# Pola PCE (polad) 設定 — v1.4.0 公式例 (examples/containerlab/srv6-explicit-path-l3vpn) に準拠
+# 2026-12-09 実測: log.path / log.name / ted セクションが無いと polad が起動時エラーで落ちる (U5 解消)
+global:
+  pcep:
+    address: "::"
+    port: 4189
+  grpcServer:
+    address: "127.0.0.1"
+    port: 50051
+  log:
+    path: "/var/log/pola/"
+    name: "polad.log"
+  ted:
+    enable: false
+  usidMode: false
