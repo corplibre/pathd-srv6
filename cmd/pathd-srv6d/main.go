@@ -1,9 +1,11 @@
 // Command pathd-srv6d is the entry point of the pathd-srv6 PCC daemon.
 //
-// M1: the daemon holds a PCEP session with a Stateful PCE (Pola) —
-// OPEN negotiation with PST=3 + SRv6 capability advertisement, RFC
-// 8231 state synchronization, keepalives, and reconnect with
-// close-wait. It holds no policies yet; policy handling lands in M2.
+// M2: the daemon holds a PCEP session with a Stateful PCE (Pola)
+// and gives PCInitiate / PCUpdate substance: received SR Policies
+// are recorded in the state ledger and answered with complete PCRpt
+// reports (IPV6-LSP-IDENTIFIERS TLV + SR Policy association), so the
+// PCE can register, update, and delete them. Kernel installation of
+// the policies lands in M3; at M2 the ledger is the boundary.
 package main
 
 import (
@@ -16,11 +18,12 @@ import (
 	"syscall"
 
 	"pathd-srv6/internal/pcep"
+	"pathd-srv6/internal/state"
 )
 
 // version is a placeholder until the release process is decided
 // (daemon name and publication form are pending a user decision).
-const version = "0.0.0-m1"
+const version = "0.0.0-m2"
 
 func main() {
 	var (
@@ -45,13 +48,21 @@ func main() {
 
 	slog.Info("pathd-srv6d starting", "version", version, "pce", *pceAddr)
 
+	ledger := state.NewLedger()
+	handler := &pcep.PolicyHandler{Ledger: ledger}
+
 	client := pcep.NewClient(pcep.Config{
 		PCEAddr:   *pceAddr,
 		LocalAddr: *localAddr,
 		SessionID: uint8(*sessionID),
 		Keepalive: uint8(*keepalive),
 		DeadTimer: uint8(*deadTimer),
+		Source:    pcep.LedgerSource{Ledger: ledger},
+		Handler:   handler,
 	})
+	// The handler answers operations with PCRpt on the client's
+	// active session; wire it up now that the client exists.
+	handler.Sender = client
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

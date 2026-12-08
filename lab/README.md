@@ -21,3 +21,17 @@ OpenPCC:
 Then check `pola session` inside the pola container: the session
 must be `up` with `LSP-DB Sync: finished` and SRv6-PCE-CAPABILITY /
 PATH-SETUP-TYPE-CAPABILITY: SRv6-TE in the Common capabilities.
+
+M2 usage: same bring-up as M1. With the daemon running in `r2`,
+drive the policy lifecycle from the `pola` container:
+
+    pola sr-policy add -f /pola/policy-r2.yaml --no-sid-validate
+    pola sr-policy list            # policy registered (PlspID, Color, SegmentList)
+    pola sr-policy add -f /pola/policy-r2-v2.yaml --no-sid-validate
+    pola sr-policy list            # SegmentList updated (via PCUpdate)
+    pola sr-policy delete -f /pola/policy-r2.yaml
+    pola sr-policy list            # policy gone
+
+The daemon logs each ledger operation (`policy created` /
+`policy updated` / `policy removed`). A tcpdump capture of the full
+cycle is in the VM trial capture set (`m2.pcap`).
