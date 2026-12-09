@@ -51,7 +51,10 @@ type Entry struct {
 // entries into the kernel through the installer and mirrors the
 // outcome in Entry.Installed; reconciliation between the ledger
 // and the kernel lives in the installer (it owns the kernel side).
-// State Timeout handling lands in M5.
+// State Timeout handling lives with the handler (M5): the session
+// layer reports loss and re-establishment, and on expiry the
+// handler removes entries here and withdraws them from the kernel
+// through the installer.
 //
 // A Ledger is safe for concurrent use.
 type Ledger struct {

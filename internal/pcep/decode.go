@@ -44,6 +44,50 @@ func iterateObjects(body []byte, fn func(hdr wire.CommonObjectHeader, objectBody
 	return nil
 }
 
+// DecodeError classifies a message body that could not be decoded
+// with the PCEP-ERROR values the handler answers with (M5). Only the
+// cases with exact registry values are classified here (mandatory
+// object missing, RFC 8231 §8.5); any other decode failure is
+// returned unclassified and the handler falls back to a generic
+// invalid-object error (see errors.go).
+type DecodeError struct {
+	ErrorType  uint8
+	ErrorValue uint8
+	Err        error
+}
+
+func (e *DecodeError) Error() string { return e.Err.Error() }
+func (e *DecodeError) Unwrap() error { return e.Err }
+
+func missingObject(errType, errValue uint8, what string) *DecodeError {
+	return &DecodeError{
+		ErrorType:  errType,
+		ErrorValue: errValue,
+		Err:        fmt.Errorf("mandatory object missing: %s", what),
+	}
+}
+
+// scanSRPID makes a best-effort pass over a (possibly malformed)
+// message body and returns the SRP-ID of the first SRP object that
+// decodes, or 0. It exists so a PCErr answering an undecodable
+// PCInitiate/PCUpdate can still carry the SRP correlation the RFC
+// requires (RFC 8231 §5.3) whenever the SRP object itself survived.
+func scanSRPID(body []byte) uint32 {
+	var id uint32
+	errStop := fmt.Errorf("srp found")
+	_ = iterateObjects(body, func(hdr wire.CommonObjectHeader, objectBody []byte) error {
+		if hdr.ObjectClass != wire.ObjectClassSRP {
+			return nil
+		}
+		o := &wire.SrpObject{}
+		if err := o.DecodeFromBytes(hdr.ObjectType, objectBody); err == nil {
+			id = o.SrpID
+		}
+		return errStop
+	})
+	return id
+}
+
 // DecodePCInitiate decodes the body of a PCInitiate message (the
 // bytes after the PCEP common header) into a PCInitiateMessage.
 // Both the creation form and the delete form (SRP R flag set,
@@ -100,10 +144,10 @@ func DecodePCInitiate(body []byte) (*wire.PCInitiateMessage, error) {
 	}
 
 	if m.SrpObject == nil {
-		return nil, fmt.Errorf("PCInitiate without SRP object")
+		return nil, missingObject(errTypeMandatoryObjectMissing, errValueSRPObjectMissing, "SRP object in PCInitiate")
 	}
 	if m.LSPObject == nil {
-		return nil, fmt.Errorf("PCInitiate without LSP object")
+		return nil, missingObject(errTypeMandatoryObjectMissing, errValueLSPObjectMissing, "LSP object in PCInitiate")
 	}
 
 	return m, nil
@@ -147,13 +191,13 @@ func DecodePCUpdate(body []byte) (*wire.PCUpdMessage, error) {
 	}
 
 	if m.SrpObject == nil {
-		return nil, fmt.Errorf("PCUpdate without SRP object")
+		return nil, missingObject(errTypeMandatoryObjectMissing, errValueSRPObjectMissing, "SRP object in PCUpdate")
 	}
 	if m.LSPObject == nil {
-		return nil, fmt.Errorf("PCUpdate without LSP object")
+		return nil, missingObject(errTypeMandatoryObjectMissing, errValueLSPObjectMissing, "LSP object in PCUpdate")
 	}
 	if m.EroObject == nil {
-		return nil, fmt.Errorf("PCUpdate without ERO object")
+		return nil, missingObject(errTypeMandatoryObjectMissing, errValueEROObjectMissing, "ERO object in PCUpdate")
 	}
 
 	return m, nil

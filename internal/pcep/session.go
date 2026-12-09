@@ -70,6 +70,15 @@ type Config struct {
 	// Handler receives messages the session layer does not consume;
 	// nil means they are logged and ignored.
 	Handler MessageHandler
+	// OnSessionUp is called after a session is established and
+	// state synchronization has completed; OnSessionDown is called
+	// when an established session ends, for any reason (peer close,
+	// dead timer, dial failure of a later attempt does not re-fire
+	// it). Both are optional, run on the client's goroutine, and
+	// must be quick and non-blocking. The State Timeout keeper is
+	// driven through these callbacks (M5).
+	OnSessionUp   func()
+	OnSessionDown func()
 }
 
 func (c Config) withDefaults() Config {
@@ -143,6 +152,21 @@ func (c *Client) SendReports(reports ...*wire.StateReport) error {
 	return s.sendRaw(b)
 }
 
+// SendError sends a PCErr message on the active session (used by
+// the policy handler from M5 on to answer operations it cannot
+// honour). It fails when no session is up.
+func (c *Client) SendError(msg *wire.PCErrMessage) error {
+	c.mu.Lock()
+	s := c.active
+	c.mu.Unlock()
+
+	if s == nil {
+		return errors.New("no active PCEP session")
+	}
+
+	return s.sendMessage(msg)
+}
+
 // Run connects to the PCE and maintains the session, reconnecting with
 // backoff after failures, until ctx is cancelled. It returns nil on
 // context cancellation.
@@ -213,7 +237,16 @@ func (c *Client) serveOnce(ctx context.Context) error {
 	}()
 
 	s.client = c
-	return s.run(ctx)
+	err = s.run(ctx)
+
+	// The session counts as lost for State Timeout purposes only
+	// if it had actually been established and synchronized; a
+	// failed dial or negotiation never armed anything.
+	if s.established && c.cfg.OnSessionDown != nil {
+		c.cfg.OnSessionDown()
+	}
+
+	return err
 }
 
 type session struct {
@@ -224,6 +257,10 @@ type session struct {
 	sendMu   sync.Mutex
 	lastRecv atomic.Int64 // UnixNano of the last received message
 	peer     PeerInfo
+
+	// established is set once OPEN negotiation and state
+	// synchronization have both completed (see run).
+	established bool
 }
 
 func (s *session) log() *slog.Logger { return s.cfg.Logger }
@@ -267,6 +304,11 @@ func (s *session) run(ctx context.Context) error {
 
 	if err := s.synchronize(); err != nil {
 		return fmt.Errorf("state synchronization: %w", err)
+	}
+
+	s.established = true
+	if s.cfg.OnSessionUp != nil {
+		s.cfg.OnSessionUp()
 	}
 
 	s.log().Info("pcep session established and synchronized",

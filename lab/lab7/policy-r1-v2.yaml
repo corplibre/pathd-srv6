@@ -1,0 +1,21 @@
+# r1（ヘッドエンド）向け explicit ポリシー v2 — M5 の一巡確認用
+# v1（policy-r1.yaml）と同じ name／color／endpoint で、セグメント
+# リストだけを r3 -> r5 -> r6 に変えたもの。Pola へ再投入すると
+# 登録済みポリシーへの更新として PCUpdate が流れる（試行 §8.2(c)
+# と M2／M3 で実測した更新形）。
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:100::1"
+  headend: "fd00:100::1"
+  endpoint: "fd00:100::12"
+  name: m4-r1-vrf
+  color: 100
+  candidatePath:
+    explicit:
+      segmentList:
+        - sid: "5f00:1:3:1::"
+          localAddr: "fd00:100::3"
+        - sid: "5f00:1:5:1::"
+          localAddr: "fd00:100::5"
+        - sid: "5f00:1:6:1::"
+          localAddr: "fd00:100::6"

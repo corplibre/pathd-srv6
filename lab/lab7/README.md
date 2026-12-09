@@ -64,3 +64,39 @@ r1 encapsulates towards h2 via r2 → r4 → r6 (the M3 detour).
     docker exec pcep7-hb ping -c 3 fd00:100::12    # direct, no SRH
     docker exec pcep7-pola pola sr-policy delete -f /pola/policy-r1.yaml
     docker compose down
+
+## M5 — full cycle + failure cases
+
+`m5-scenario.sh` runs the whole acceptance cycle as one script
+(daemon started with `-state-timeout 45` so expiry is observable)
+and writes PASS/FAIL lines plus captures into `capture/`:
+
+    sh ./m5-scenario.sh        # log: capture/m5-scenario.log
+
+Steps: S1 register v1 (`policy-r1.yaml`, r2 → r4 → r6) → S2
+update to v2 (`policy-r1-v2.yaml`, r3 → r5 → r6, a real PCUpdate)
+→ S3 short PCE outage (forwarding maintained over the detour;
+resync re-registers the held policy) → S4 long outage (state
+timeout expiry removes the policy from ledger and kernel; traffic
+falls back to the plain path; Pola re-syncs to an empty list) →
+S5 daemon restart (re-registration takes a fresh PLSP-ID; startup
+reconciliation sweeps the orphaned table/rule; Pola, kernel and
+ledger agree afterwards) → S6 conditional PCErr probe → S7
+teardown. Measured result (2026-12-09): 25 PASS, 0 FAIL.
+
+S6 note: Pola discards a session's LSPs when the session closes,
+so after the S5 daemon restart Pola's list was empty and an
+"update for an unknown PLSP-ID" cannot be induced against the
+real Pola — the wire-level PCErr behavior is instead verified by
+`fakepce/` (a stand-in PCE in this directory) against the daemon
+on the host:
+
+    go build -o /tmp/fakepce ./fakepce
+    go build -o /tmp/pathd-srv6d ../../../../cmd/pathd-srv6d
+    /tmp/fakepce -listen 127.0.0.1:4189 &
+    /tmp/pathd-srv6d -pce 127.0.0.1:4189 -local 127.0.0.1:0 \
+        -install=false -state-timeout 0
+
+Expected: three PASS lines (PCErr 19/3 for an unknown PLSP-ID,
+6/9 for a PCUpdate without ERO, 10/1 for a truncated PCInitiate);
+captured output in `capture/m5-fakepce.log`.

@@ -1,8 +1,17 @@
 // Command pathd-srv6d is the entry point of the pathd-srv6 PCC daemon.
 //
-// M4: on top of the M3 kernel installer, steering can now be
-// scoped per tenant VRF. A static bindings file (-steering-file)
-// ties colors to VRF names; a policy whose color is bound gets one
+// M5: on top of the M4 VRF-scoped steering, the daemon now covers
+// the failure cases of the design (§4). While the PCEP session is
+// down, held policies are retained — their kernel steering keeps
+// forwarding — for up to the State Timeout Interval
+// (-state-timeout, RFC 8231); if the interval expires before the
+// session is re-established and synchronized, the policies are
+// removed from the ledger and the kernel. Rejected operations
+// (unknown or non-delegated PLSP-ID, unacceptable instantiation
+// parameters, malformed messages) are answered with PCErr
+// carrying the registry values the RFCs mandate, instead of being
+// silently dropped. A static bindings file (-steering-file) ties
+// colors to VRF names; a policy whose color is bound gets one
 // policy-routing rule per VRF (iif = the VRF device, at priorities
 // below the kernel's l3mdev rule) instead of the single global
 // rule, so only that tenant's traffic takes the policy's path.
@@ -25,6 +34,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"pathd-srv6/internal/installer"
 	"pathd-srv6/internal/pcep"
@@ -34,7 +44,7 @@ import (
 
 // version is a placeholder until the release process is decided
 // (daemon name and publication form are pending a user decision).
-const version = "0.0.0-m4"
+const version = "0.0.0-m5"
 
 func main() {
 	var (
@@ -44,6 +54,8 @@ func main() {
 		keepalive = flag.Uint("keepalive", 30, "keepalive interval in seconds")
 		deadTimer = flag.Uint("deadtimer", 120, "dead timer in seconds")
 		showVer   = flag.Bool("version", false, "print version and exit")
+
+		stateTimeout = flag.Uint("state-timeout", 300, "State Timeout Interval in seconds (RFC 8231): how long held policies survive a lost PCEP session before they are removed from the ledger and the kernel; 0 disables expiry (policies are retained indefinitely)")
 
 		install      = flag.Bool("install", true, "program received policies into the kernel via netlink")
 		tableBase    = flag.Int("table-base", installer.DefaultTableBase, "first routing table of the dedicated range")
@@ -87,14 +99,18 @@ func main() {
 		}
 	}
 
-	slog.Info("pathd-srv6d starting", "version", version, "pce", *pceAddr)
+	slog.Info("pathd-srv6d starting", "version", version, "pce", *pceAddr,
+		"stateTimeout", time.Duration(*stateTimeout)*time.Second)
 	if bindings != nil {
 		slog.Info("steering bindings loaded",
 			"file", *steeringFile, "bindings", bindings.Len(), "vrfs", bindings.VRFs())
 	}
 
 	ledger := state.NewLedger()
-	handler := &pcep.PolicyHandler{Ledger: ledger}
+	handler := &pcep.PolicyHandler{
+		Ledger:       ledger,
+		StateTimeout: time.Duration(*stateTimeout) * time.Second,
+	}
 
 	if *install {
 		cfg := installer.Config{
@@ -123,10 +139,17 @@ func main() {
 		DeadTimer: uint8(*deadTimer),
 		Source:    pcep.LedgerSource{Ledger: ledger},
 		Handler:   handler,
+		// The State Timeout keeper is driven by the session
+		// lifecycle: loss arms it, re-establishment and completed
+		// synchronization disarm it.
+		OnSessionUp:   handler.SessionEstablished,
+		OnSessionDown: handler.SessionLost,
 	})
-	// The handler answers operations with PCRpt on the client's
-	// active session; wire it up now that the client exists.
+	// The handler answers operations with PCRpt (and, since M5,
+	// rejected operations with PCErr) on the client's active
+	// session; wire it up now that the client exists.
 	handler.Sender = client
+	handler.ErrorSender = client
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

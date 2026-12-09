@@ -21,6 +21,7 @@ services:
     volumes:
       - ./polad.yaml:/pola/polad.yaml:ro
       - ./policy-r1.yaml:/pola/policy-r1.yaml:ro
+      - ./policy-r1-v2.yaml:/pola/policy-r1-v2.yaml:ro
     networks:
       underlay:
         ipv6_address: fd00:100::254
