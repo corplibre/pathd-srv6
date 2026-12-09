@@ -2,6 +2,7 @@ package installer
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ type fakeBackend struct {
 	mu            sync.Mutex
 	routes        map[int][]Route
 	rules         []Rule
+	vrfs          map[string]bool // VRF devices that "exist"
 	probeEncapErr error
 	probeRedErr   error
 	addRouteErr   error // one-shot
@@ -24,7 +26,7 @@ type fakeBackend struct {
 }
 
 func newFakeBackend() *fakeBackend {
-	return &fakeBackend{routes: make(map[int][]Route)}
+	return &fakeBackend{routes: make(map[int][]Route), vrfs: make(map[string]bool)}
 }
 
 func (f *fakeBackend) AddRoute(r Route) error {
@@ -103,6 +105,15 @@ func (f *fakeBackend) Probe(mode Mode, _ int) error {
 		return f.probeRedErr
 	}
 	return f.probeEncapErr
+}
+
+func (f *fakeBackend) CheckVRF(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.vrfs[name] {
+		return fmt.Errorf("%w: %q", ErrNoSuchVRF, name)
+	}
+	return nil
 }
 
 func (f *fakeBackend) allRoutes() []Route {
@@ -359,15 +370,17 @@ func TestReconcileCleansOrphansAndFixesStaleRoutes(t *testing.T) {
 	// - entryB installed with a stale segment list and no rule,
 	// - an orphan route and rule from a dead policy,
 	// - an unrelated route and rule outside the managed range.
-	routeA, ruleA, err := in.desired(entryA)
+	routeA, rulesA, err := in.desired(entryA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := backend.AddRoute(routeA); err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.AddRule(ruleA); err != nil {
-		t.Fatal(err)
+	for _, ruleA := range rulesA {
+		if err := backend.AddRule(ruleA); err != nil {
+			t.Fatal(err)
+		}
 	}
 	staleB := Route{Table: 102, Dst: netip.MustParsePrefix("fd00:100::13/128"),
 		Segments: []netip.Addr{netip.MustParseAddr("5f00:1:9:1::")}, Mode: ModeEncap}

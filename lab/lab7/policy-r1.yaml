@@ -1,0 +1,20 @@
+# r1（ヘッドエンド）向け explicit ポリシー — lab6 と同じ迂回経路
+# 経路: r1 -(encap)-> r2 -> r4 -> r6 -(decap)-> h2 (fd00:100::12)
+# color 100 は steering.txt で vrfA にだけ結線される。
+# 投入想定: pola sr-policy add -f policy-r1.yaml --no-sid-validate
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:100::1"
+  headend: "fd00:100::1"
+  endpoint: "fd00:100::12"
+  name: m4-r1-vrf
+  color: 100
+  candidatePath:
+    explicit:
+      segmentList:
+        - sid: "5f00:1:2:1::"
+          localAddr: "fd00:100::2"
+        - sid: "5f00:1:4:1::"
+          localAddr: "fd00:100::4"
+        - sid: "5f00:1:6:1::"
+          localAddr: "fd00:100::6"

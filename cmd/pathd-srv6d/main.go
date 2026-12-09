@@ -1,14 +1,18 @@
 // Command pathd-srv6d is the entry point of the pathd-srv6 PCC daemon.
 //
-// M3: on top of the M2 ledger behaviour (PCEP session with a
-// Stateful PCE, complete PCRpt registration), received SR Policies
-// are now programmed into the Linux kernel by the installer:
-// H.Encaps / H.Encaps.Red steering routes in a dedicated table
-// range, reached through policy-routing rules. At startup the
-// installer reconciles the kernel against the ledger, removing
-// orphaned routes left by a previous daemon life. Kernel
-// installation can be disabled (-install=false), which restores
-// the M2 ledger-only behaviour.
+// M4: on top of the M3 kernel installer, steering can now be
+// scoped per tenant VRF. A static bindings file (-steering-file)
+// ties colors to VRF names; a policy whose color is bound gets one
+// policy-routing rule per VRF (iif = the VRF device, at priorities
+// below the kernel's l3mdev rule) instead of the single global
+// rule, so only that tenant's traffic takes the policy's path.
+// Policies bound to a VRF that does not exist fail installation
+// and are reported operationally down. The PCEP session itself
+// stays on the underlay (global) side: VRF wiring never affects
+// session reachability. At startup the installer reconciles the
+// kernel against the ledger, removing orphaned routes left by a
+// previous daemon life. Kernel installation can be disabled
+// (-install=false), which restores the M2 ledger-only behaviour.
 package main
 
 import (
@@ -25,11 +29,12 @@ import (
 	"pathd-srv6/internal/installer"
 	"pathd-srv6/internal/pcep"
 	"pathd-srv6/internal/state"
+	"pathd-srv6/internal/steering"
 )
 
 // version is a placeholder until the release process is decided
 // (daemon name and publication form are pending a user decision).
-const version = "0.0.0-m3"
+const version = "0.0.0-m4"
 
 func main() {
 	var (
@@ -40,13 +45,15 @@ func main() {
 		deadTimer = flag.Uint("deadtimer", 120, "dead timer in seconds")
 		showVer   = flag.Bool("version", false, "print version and exit")
 
-		install    = flag.Bool("install", true, "program received policies into the kernel via netlink")
-		tableBase  = flag.Int("table-base", installer.DefaultTableBase, "first routing table of the dedicated range")
-		tableRange = flag.Int("table-range", installer.DefaultTableRange, "number of routing tables in the dedicated range")
-		ruleBase   = flag.Int("rule-priority-base", installer.DefaultRulePriorityBase, "first rule priority used for steering rules")
-		locators   = flag.String("locators", "", "this node's SRv6 locator prefixes, comma-separated (own-SID filter input)")
-		encapMode  = flag.String("encap-mode", "auto", "seg6 encapsulation mode: auto (probe; selects H.Encaps, reports H.Encaps.Red installability), encap, or red (operator-selected H.Encaps.Red)")
-		outIface   = flag.String("oif", "", "egress interface installed routes are bound to (empty: no explicit device)")
+		install      = flag.Bool("install", true, "program received policies into the kernel via netlink")
+		tableBase    = flag.Int("table-base", installer.DefaultTableBase, "first routing table of the dedicated range")
+		tableRange   = flag.Int("table-range", installer.DefaultTableRange, "number of routing tables in the dedicated range")
+		ruleBase     = flag.Int("rule-priority-base", installer.DefaultRulePriorityBase, "first rule priority used for global steering rules")
+		vrfRuleBase  = flag.Int("vrf-rule-priority-base", installer.DefaultVRFRulePriorityBase, "first rule priority used for VRF-scoped steering rules (must stay below the kernel l3mdev rule at 1000)")
+		steeringFile = flag.String("steering-file", "", "static VRF-to-color steering bindings file (\"<vrf-name> <color>\" per line); empty: all policies are steered globally")
+		locators     = flag.String("locators", "", "this node's SRv6 locator prefixes, comma-separated (own-SID filter input)")
+		encapMode    = flag.String("encap-mode", "auto", "seg6 encapsulation mode: auto (probe; selects H.Encaps, reports H.Encaps.Red installability), encap, or red (operator-selected H.Encaps.Red)")
+		outIface     = flag.String("oif", "", "egress interface installed routes are bound to (empty: no explicit device)")
 	)
 	flag.Parse()
 
@@ -66,20 +73,44 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Steering bindings are read once, at startup (the stage-1
+	// static rule file of the design). A file that cannot be read
+	// or parsed is a startup error, never a silent fall back to
+	// global steering: steering a tenant by the wrong scope is
+	// worse than not starting.
+	var bindings *steering.Bindings
+	if *steeringFile != "" {
+		bindings, err = steering.Load(*steeringFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load steering bindings: %v\n", err)
+			os.Exit(2)
+		}
+	}
+
 	slog.Info("pathd-srv6d starting", "version", version, "pce", *pceAddr)
+	if bindings != nil {
+		slog.Info("steering bindings loaded",
+			"file", *steeringFile, "bindings", bindings.Len(), "vrfs", bindings.VRFs())
+	}
 
 	ledger := state.NewLedger()
 	handler := &pcep.PolicyHandler{Ledger: ledger}
 
 	if *install {
-		if inst := setupInstaller(installer.Config{
-			TableBase:        *tableBase,
-			TableRange:       *tableRange,
-			RulePriorityBase: *ruleBase,
-			OwnLocators:      ownLocators,
-			Mode:             *encapMode,
-			OutInterface:     *outIface,
-		}, ledger); inst != nil {
+		cfg := installer.Config{
+			TableBase:           *tableBase,
+			TableRange:          *tableRange,
+			RulePriorityBase:    *ruleBase,
+			VRFRulePriorityBase: *vrfRuleBase,
+			OwnLocators:         ownLocators,
+			Mode:                *encapMode,
+			OutInterface:        *outIface,
+		}
+		if bindings != nil {
+			cfg.VRFScopes = bindings.ScopesFor
+			cfg.VRFOrder = bindings.VRFs()
+		}
+		if inst := setupInstaller(cfg, ledger); inst != nil {
 			handler.Installer = inst
 		}
 	}

@@ -19,6 +19,14 @@
 //   - Install and removal are symmetric: an update removes the old
 //     segment list's routes before installing the new one, and a
 //     failed install rolls back partial state.
+//   - Steering is scoped by tenant VRF (M4): a policy whose color
+//     is bound to VRFs (internal/steering) gets one rule per VRF,
+//     selecting traffic by the VRF device it arrived from; an
+//     unbound color keeps the single global rule. All scopes share
+//     the policy's one dedicated table — the route itself does not
+//     depend on the arrival VRF. A bound VRF that does not exist
+//     fails the install as a whole, so the policy is reported down
+//     rather than silently half-installed.
 //
 // No zebra API is used; routes stay inside the dedicated table range
 // so they cannot collide with FRR's routing.
@@ -32,6 +40,7 @@ import (
 	"slices"
 	"sync"
 
+	"pathd-srv6/internal/policy"
 	"pathd-srv6/internal/state"
 )
 
@@ -76,16 +85,19 @@ func (r Route) equal(o Route) bool {
 }
 
 // Rule is one managed policy-routing rule steering traffic for Dst
-// into a dedicated table. At M3 the rule lives in the global rule
-// database (no VRF selector); VRF wiring is M4.
+// into a dedicated table. VRF, when non-empty, scopes the rule to
+// traffic arriving from that VRF (the rule's iif selector names the
+// VRF device): only that tenant's traffic is steered. An empty VRF
+// is the global rule of M3, matching traffic from anywhere.
 type Rule struct {
 	Priority int
 	Dst      netip.Prefix
 	Table    int
+	VRF      string
 }
 
 func (r Rule) equal(o Rule) bool {
-	return r.Priority == o.Priority && r.Dst == o.Dst && r.Table == o.Table
+	return r.Priority == o.Priority && r.Dst == o.Dst && r.Table == o.Table && r.VRF == o.VRF
 }
 
 // Backend abstracts the netlink operations the installer needs. The
@@ -105,7 +117,18 @@ type Backend interface {
 	// given table and removes it again, reporting whether the
 	// running kernel accepts the mode at all.
 	Probe(mode Mode, table int) error
+	// CheckVRF reports whether a VRF device with the given name
+	// exists. VRF-scoped installation checks this before touching
+	// the kernel: a policy bound to a VRF that is not there (never
+	// provisioned, or deleted) must fail the install — and be
+	// reported down — rather than leave a detached rule behind
+	// while claiming success.
+	CheckVRF(name string) error
 }
+
+// ErrNoSuchVRF is returned (wrapped) by Backend.CheckVRF when no
+// VRF device carries the requested name.
+var ErrNoSuchVRF = errors.New("no such VRF device")
 
 // ErrUnsupported is returned by the backend on platforms without a
 // netlink implementation (anything but Linux).
@@ -123,6 +146,26 @@ type Config struct {
 	// Managed rules are recognized by pointing into the table range
 	// with a priority at or above this base.
 	RulePriorityBase int
+	// VRFRulePriorityBase is the first rule priority used for
+	// VRF-scoped rules. It must sit below the kernel's l3mdev rule
+	// (priority 1000): traffic arriving from a VRF is first offered
+	// to the VRF's own table by that rule, so a steering rule at or
+	// above it would never be consulted for destinations the VRF
+	// table can already reach (measured in the M4 lab). Global
+	// rules keep RulePriorityBase; the two bases also delimit the
+	// priority window reconciliation treats as managed.
+	VRFRulePriorityBase int
+	// VRFScopes resolves a policy color to the VRF names its
+	// steering is bound to (the steering package's bindings,
+	// supplied by main). A nil function — or an empty result —
+	// means the policy is steered globally, the M3 behaviour.
+	VRFScopes func(color uint32) []string
+	// VRFOrder lists every bound VRF name in a stable (sorted)
+	// order. Per-VRF rule priorities are derived from a name's
+	// index in this list, so the derivation is deterministic for a
+	// given binding set; reconciliation repairs the drift when the
+	// set changes between runs.
+	VRFOrder []string
 	// OwnLocators are this node's SRv6 locator prefixes. They are
 	// the input of the own-SID filter (filter.go); the installer
 	// itself installs no local SIDs, so at M3 they are used for
@@ -145,6 +188,10 @@ const (
 	DefaultTableBase        = 10000
 	DefaultTableRange       = 1024
 	DefaultRulePriorityBase = 1000
+	// DefaultVRFRulePriorityBase places VRF-scoped rules below
+	// the kernel's l3mdev rule (1000) and above the local rule
+	// (0); see Config.VRFRulePriorityBase.
+	DefaultVRFRulePriorityBase = 100
 	// rulePrioritySpan bounds the priorities recognized as managed
 	// during reconciliation (priorities are base+PLSP-ID).
 	rulePrioritySpan = 100000
@@ -165,7 +212,7 @@ type Installer struct {
 
 type installedPolicy struct {
 	route Route
-	rule  Rule
+	rules []Rule
 }
 
 // New returns an Installer. Call DetectMode before installing.
@@ -178,6 +225,9 @@ func New(backend Backend, cfg Config, logger *slog.Logger) *Installer {
 	}
 	if cfg.RulePriorityBase == 0 {
 		cfg.RulePriorityBase = DefaultRulePriorityBase
+	}
+	if cfg.VRFRulePriorityBase == 0 {
+		cfg.VRFRulePriorityBase = DefaultVRFRulePriorityBase
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = "auto"
@@ -266,21 +316,61 @@ func (in *Installer) tableFor(plspID uint32) int {
 	return in.cfg.TableBase + int(plspID%uint32(in.cfg.TableRange))
 }
 
-// rulePriorityFor maps a PLSP-ID to its rule priority.
+// rulePriorityFor maps a PLSP-ID to the priority of its global
+// (unscoped) rule.
 func (in *Installer) rulePriorityFor(plspID uint32) int {
 	return in.cfg.RulePriorityBase + int(plspID)
 }
 
-// desired builds the route and rule a ledger entry should have in
-// the kernel.
-func (in *Installer) desired(e state.Entry) (Route, Rule, error) {
+// vrfRulePriorityFor maps a (PLSP-ID, VRF) pair to the priority of
+// its VRF-scoped rule: VRFRulePriorityBase + PLSP-ID*len(VRFOrder)
+// + index(VRF). For a fixed binding set this is unique per pair —
+// uniqueness matters, because two policies may share an endpoint
+// (different colors) and bind the same VRF; with equal priorities
+// the kernel would evaluate their rules in insertion order and the
+// steering outcome would depend on history instead of derivation.
+// A VRF missing from VRFOrder (the scope resolver and the order
+// list disagree — main builds both from one binding set, so this
+// is defensive) sorts after all listed names, by its position in
+// the policy's own scope list.
+func (in *Installer) vrfRulePriorityFor(plspID uint32, vrf string, scopeIndex int) int {
+	stride := len(in.cfg.VRFOrder)
+	if stride == 0 {
+		stride = 1
+	}
+	idx := slices.Index(in.cfg.VRFOrder, vrf)
+	if idx < 0 {
+		idx = len(in.cfg.VRFOrder) + scopeIndex
+	}
+	return in.cfg.VRFRulePriorityBase + int(plspID)*stride + idx
+}
+
+// scopesFor returns the VRF names a policy's steering is bound to
+// (empty: global steering).
+func (in *Installer) scopesFor(p policy.Policy) []string {
+	if in.cfg.VRFScopes == nil {
+		return nil
+	}
+	return in.cfg.VRFScopes(p.Color)
+}
+
+// desired builds the route and rules a ledger entry should have in
+// the kernel. The route is scope-independent — the encap route a
+// policy installs is the same whichever VRF the traffic arrived
+// from — so all scopes share the policy's one dedicated table
+// (the M3 placement), and each scope contributes one rule pointing
+// into it. A color with no binding gets the single global rule of
+// M3. Before building scoped rules, every named VRF is checked
+// against the kernel: a missing VRF fails the whole install (the
+// caller reports the policy down), never a partial success.
+func (in *Installer) desired(e state.Entry) (Route, []Rule, error) {
 	p := e.Policy
 	cp := p.ActiveCandidatePath()
 	if cp == nil || len(cp.Segments) == 0 {
-		return Route{}, Rule{}, fmt.Errorf("policy %q has no segment list to install", p.Name)
+		return Route{}, nil, fmt.Errorf("policy %q has no segment list to install", p.Name)
 	}
 	if !p.Endpoint.Is6() {
-		return Route{}, Rule{}, fmt.Errorf("policy %q: endpoint %v is not IPv6", p.Name, p.Endpoint)
+		return Route{}, nil, fmt.Errorf("policy %q: endpoint %v is not IPv6", p.Name, p.Endpoint)
 	}
 	segments := make([]netip.Addr, 0, len(cp.Segments))
 	for _, s := range cp.Segments {
@@ -289,16 +379,35 @@ func (in *Installer) desired(e state.Entry) (Route, Rule, error) {
 	table := in.tableFor(e.PlspID)
 	dst := netip.PrefixFrom(p.Endpoint, p.Endpoint.BitLen())
 	route := Route{Table: table, Dst: dst, Segments: segments, Mode: in.mode}
-	rule := Rule{Priority: in.rulePriorityFor(e.PlspID), Dst: dst, Table: table}
-	return route, rule, nil
+
+	scopes := in.scopesFor(p)
+	if len(scopes) == 0 {
+		rule := Rule{Priority: in.rulePriorityFor(e.PlspID), Dst: dst, Table: table}
+		return route, []Rule{rule}, nil
+	}
+	rules := make([]Rule, 0, len(scopes))
+	for i, vrf := range scopes {
+		if err := in.backend.CheckVRF(vrf); err != nil {
+			return Route{}, nil, fmt.Errorf("policy %q: steering scope: %w", p.Name, err)
+		}
+		rules = append(rules, Rule{
+			Priority: in.vrfRulePriorityFor(e.PlspID, vrf, i),
+			Dst:      dst,
+			Table:    table,
+			VRF:      vrf,
+		})
+	}
+	return route, rules, nil
 }
 
 // Install programs the active candidate path of a ledger entry into
 // the kernel (steering route in the policy's dedicated table, plus
-// the rule that steers endpoint traffic into it). Installing an
-// entry that is already installed replaces the old segment list's
-// routes first (plan section 2, item 4). A failed install rolls
-// back whatever was partially programmed.
+// the rules that steer traffic into it — one global rule, or one
+// rule per bound VRF). Installing an entry that is already
+// installed replaces the old segment list's routes first (plan
+// section 2, item 4). A failed install rolls back whatever was
+// partially programmed, so a policy is never left half-steered
+// while being reported down.
 func (in *Installer) Install(e state.Entry) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -307,13 +416,13 @@ func (in *Installer) Install(e state.Entry) error {
 		return errors.New("installer: DetectMode has not been called")
 	}
 
-	route, rule, err := in.desired(e)
+	route, rules, err := in.desired(e)
 	if err != nil {
 		return err
 	}
 
 	if old, ok := in.installed[e.PlspID]; ok {
-		if old.route.equal(route) && old.rule.equal(rule) {
+		if old.route.equal(route) && rulesEqual(old.rules, rules) {
 			return nil
 		}
 		if err := in.removeLocked(old); err != nil {
@@ -326,19 +435,42 @@ func (in *Installer) Install(e state.Entry) error {
 	if err := in.backend.AddRoute(route); err != nil {
 		return fmt.Errorf("install route for policy %q: %w", e.Policy.Name, err)
 	}
-	if err := in.backend.AddRule(rule); err != nil {
-		// Roll back the route so a failed install leaves nothing
-		// behind (plan section 1.1, item 6).
-		if derr := in.backend.DelRoute(route); derr != nil {
-			in.logger.Error("roll back route after failed rule install",
-				"plspID", e.PlspID, "err", derr)
+	added := make([]Rule, 0, len(rules))
+	for _, rule := range rules {
+		if err := in.backend.AddRule(rule); err != nil {
+			// Roll back the rules added so far and the route, so a
+			// failed install leaves nothing behind (plan section
+			// 1.1, item 6).
+			for _, addedRule := range added {
+				if derr := in.backend.DelRule(addedRule); derr != nil {
+					in.logger.Error("roll back rule after failed install",
+						"plspID", e.PlspID, "err", derr)
+				}
+			}
+			if derr := in.backend.DelRoute(route); derr != nil {
+				in.logger.Error("roll back route after failed rule install",
+					"plspID", e.PlspID, "err", derr)
+			}
+			return fmt.Errorf("install rule for policy %q: %w", e.Policy.Name, err)
 		}
-		return fmt.Errorf("install rule for policy %q: %w", e.Policy.Name, err)
+		added = append(added, rule)
 	}
 
-	in.installed[e.PlspID] = installedPolicy{route: route, rule: rule}
+	in.installed[e.PlspID] = installedPolicy{route: route, rules: rules}
 	in.logSegmentClasses(e)
 	return nil
+}
+
+func rulesEqual(a, b []Rule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].equal(b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Remove withdraws a ledger entry's routes from the kernel. It is
@@ -378,6 +510,9 @@ func (in *Installer) Remove(e state.Entry) error {
 		return fmt.Errorf("list rules for removal of policy %q: %w", e.Policy.Name, err)
 	}
 	for _, r := range rules {
+		// Any scope: removal takes out the policy's global rule
+		// and every VRF-scoped rule alike (they are told apart by
+		// their VRF selector, which removal deliberately ignores).
 		if r.Dst == dst && r.Table == table {
 			if err := in.backend.DelRule(r); err != nil {
 				return fmt.Errorf("remove rule for policy %q: %w", e.Policy.Name, err)
@@ -389,8 +524,10 @@ func (in *Installer) Remove(e state.Entry) error {
 
 func (in *Installer) removeLocked(rec installedPolicy) error {
 	var firstErr error
-	if err := in.backend.DelRule(rec.rule); err != nil {
-		firstErr = err
+	for _, rule := range rec.rules {
+		if err := in.backend.DelRule(rule); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if err := in.backend.DelRoute(rec.route); err != nil && firstErr == nil {
 		firstErr = err
@@ -451,21 +588,24 @@ func (in *Installer) Reconcile(entries []state.Entry) (ReconcileReport, error) {
 		priority int
 		dst      netip.Prefix
 		table    int
+		vrf      string
 	}
 
 	desiredRoutes := make(map[routeKey]Route)
 	desiredRules := make(map[ruleKey]Rule)
 	tracked := make(map[uint32]installedPolicy)
 	for _, e := range entries {
-		route, rule, err := in.desired(e)
+		route, rules, err := in.desired(e)
 		if err != nil {
 			in.logger.Warn("reconcile: policy not installable, skipped",
 				"plspID", e.PlspID, "policy", e.Policy.Name, "err", err)
 			continue
 		}
 		desiredRoutes[routeKey{route.Table, route.Dst}] = route
-		desiredRules[ruleKey{rule.Priority, rule.Dst, rule.Table}] = rule
-		tracked[e.PlspID] = installedPolicy{route: route, rule: rule}
+		for _, rule := range rules {
+			desiredRules[ruleKey{rule.Priority, rule.Dst, rule.Table, rule.VRF}] = rule
+		}
+		tracked[e.PlspID] = installedPolicy{route: route, rules: rules}
 	}
 
 	// Scan the dedicated tables for what is actually installed.
@@ -512,7 +652,7 @@ func (in *Installer) Reconcile(entries []state.Entry) (ReconcileReport, error) {
 		if !in.managedRule(r) {
 			continue
 		}
-		key := ruleKey{r.Priority, r.Dst, r.Table}
+		key := ruleKey{r.Priority, r.Dst, r.Table, r.VRF}
 		want, ok := desiredRules[key]
 		switch {
 		case !ok:
@@ -546,11 +686,15 @@ func (in *Installer) Reconcile(entries []state.Entry) (ReconcileReport, error) {
 
 // managedRule reports whether a rule found in the kernel belongs to
 // this daemon: it points into the dedicated table range and carries
-// a priority in the span this daemon hands out.
+// a priority in the managed window, which spans both priority bases
+// (global rules at RulePriorityBase, VRF-scoped rules at
+// VRFRulePriorityBase) plus the span this daemon hands out from the
+// higher of the two.
 func (in *Installer) managedRule(r Rule) bool {
 	if r.Table < in.cfg.TableBase || r.Table >= in.cfg.TableBase+in.cfg.TableRange {
 		return false
 	}
-	return r.Priority >= in.cfg.RulePriorityBase &&
-		r.Priority < in.cfg.RulePriorityBase+rulePrioritySpan
+	lo := min(in.cfg.RulePriorityBase, in.cfg.VRFRulePriorityBase)
+	hi := max(in.cfg.RulePriorityBase, in.cfg.VRFRulePriorityBase) + rulePrioritySpan
+	return r.Priority >= lo && r.Priority < hi
 }

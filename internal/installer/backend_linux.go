@@ -153,6 +153,11 @@ func toNetlinkRule(r Rule) netlink.Rule {
 	nr.Family = netlink.FAMILY_V6
 	nr.Dst = toIPNet(r.Dst)
 	nr.Table = r.Table
+	// The VRF scope is the rule's iif selector naming the VRF
+	// device: with l3mdev, a packet received on any interface of
+	// the VRF is looked up with the VRF device as its iif, so this
+	// matches exactly the tenant's traffic.
+	nr.IifName = r.VRF
 	return *nr
 }
 
@@ -169,6 +174,7 @@ func fromNetlinkRule(r netlink.Rule) (Rule, bool) {
 		Priority: r.Priority,
 		Dst:      netip.PrefixFrom(addr, ones).Masked(),
 		Table:    r.Table,
+		VRF:      r.IifName,
 	}, true
 }
 
@@ -194,6 +200,22 @@ func (b *netlinkBackend) ListRules() ([]Rule, error) {
 		}
 	}
 	return out, nil
+}
+
+// CheckVRF reports whether a VRF device with the given name
+// exists. A link that exists but is not a VRF device is an error
+// too: the binding names a tenant VRF, and steering by a plain
+// interface of the same name would silently scope the policy to
+// the wrong traffic.
+func (b *netlinkBackend) CheckVRF(name string) error {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrNoSuchVRF, name)
+	}
+	if _, ok := link.(*netlink.Vrf); !ok {
+		return fmt.Errorf("link %q exists but is not a VRF device", name)
+	}
+	return nil
 }
 
 // Probe installs a scratch steering route (documentation prefix,

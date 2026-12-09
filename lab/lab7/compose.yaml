@@ -1,0 +1,169 @@
+# M4 検証 lab（lab6 の拡張）— Mac Colima profile "pcep" 上で実行
+# lab6（元の3ノード足場・試行の証跡）には触らない別系統。
+#
+# 構成:
+# - アンダーレイ srv6net7 (fd00:100::/64): pola + r1..r6 + h2
+# - テナントA tenantA7 (fd00:200::/64): r1 <-> hA
+# - テナントB tenantB7 (fd00:300::/64): r1 <-> hB
+# r1（ヘッドエンド）はテナント側インタフェースをそれぞれ
+# vrfA / vrfB に収容する（node-setup7.sh）。ポリシーは color 100 を
+# vrfA にだけ結線し（steering.txt）、A のトラフィックだけが
+# 迂回経路（r2 -> r4 -> r6）を通ることを実測する。
+#
+# 前提: Colima VM 側で vrf カーネルモジュールが要る
+# （linux-modules-extra-<kernel> の導入 + modprobe vrf。
+#  手順は README.md 参照）。
+services:
+  pola:
+    image: ghcr.io/nttcom/pola:latest-debug
+    container_name: pcep7-pola
+    entrypoint: ["polad", "-f", "/pola/polad.yaml"]
+    volumes:
+      - ./polad.yaml:/pola/polad.yaml:ro
+      - ./policy-r1.yaml:/pola/policy-r1.yaml:ro
+    networks:
+      underlay:
+        ipv6_address: fd00:100::254
+        mac_address: "02:00:00:00:00:fe"
+
+  r1:
+    image: debian:bookworm
+    container_name: pcep7-r1
+    privileged: true
+    volumes:
+      - ./node-setup7.sh:/node-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup7.sh", "headend", "5f00:1:1::/48", "1", "fd00:100::1"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::1
+        mac_address: "02:00:00:00:00:01"
+      tenanta:
+        ipv6_address: fd00:200::1
+      tenantb:
+        ipv6_address: fd00:300::1
+
+  r2:
+    image: debian:bookworm
+    container_name: pcep7-r2
+    privileged: true
+    volumes:
+      - ./node-setup7.sh:/node-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup7.sh", "sr", "5f00:1:2::/48", "2", "fd00:100::2"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::2
+        mac_address: "02:00:00:00:00:02"
+
+  r3:
+    image: debian:bookworm
+    container_name: pcep7-r3
+    privileged: true
+    volumes:
+      - ./node-setup7.sh:/node-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup7.sh", "sr", "5f00:1:3::/48", "3", "fd00:100::3"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::3
+        mac_address: "02:00:00:00:00:03"
+
+  r4:
+    image: debian:bookworm
+    container_name: pcep7-r4
+    privileged: true
+    volumes:
+      - ./node-setup7.sh:/node-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup7.sh", "sr", "5f00:1:4::/48", "4", "fd00:100::4"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::4
+        mac_address: "02:00:00:00:00:04"
+
+  r5:
+    image: debian:bookworm
+    container_name: pcep7-r5
+    privileged: true
+    volumes:
+      - ./node-setup7.sh:/node-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup7.sh", "sr", "5f00:1:5::/48", "5", "fd00:100::5"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::5
+        mac_address: "02:00:00:00:00:05"
+
+  r6:
+    image: debian:bookworm
+    container_name: pcep7-r6
+    privileged: true
+    volumes:
+      - ./node-setup7.sh:/node-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/node-setup7.sh", "sr", "5f00:1:6::/48", "6", "fd00:100::6"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::6
+        mac_address: "02:00:00:00:00:06"
+
+  h2:
+    image: debian:bookworm
+    container_name: pcep7-h2
+    privileged: true
+    volumes:
+      - ./host-setup7.sh:/host-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/host-setup7.sh", "h2"]
+    networks:
+      underlay:
+        ipv6_address: fd00:100::12
+        mac_address: "02:00:00:00:00:12"
+
+  ha:
+    image: debian:bookworm
+    container_name: pcep7-ha
+    privileged: true
+    volumes:
+      - ./host-setup7.sh:/host-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/host-setup7.sh", "ha"]
+    networks:
+      tenanta:
+        ipv6_address: fd00:200::11
+
+  hb:
+    image: debian:bookworm
+    container_name: pcep7-hb
+    privileged: true
+    volumes:
+      - ./host-setup7.sh:/host-setup7.sh:ro
+      - ./capture:/capture
+    command: ["bash", "/host-setup7.sh", "hb"]
+    networks:
+      tenantb:
+        ipv6_address: fd00:300::11
+
+networks:
+  underlay:
+    name: srv6net7
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:100::/64
+          gateway: fd00:100::100
+  tenanta:
+    name: tenantA7
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:200::/64
+          gateway: fd00:200::100
+  tenantb:
+    name: tenantB7
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:300::/64
+          gateway: fd00:300::100

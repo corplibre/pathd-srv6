@@ -1,0 +1,15 @@
+# Pola PCE (polad) 設定 — lab6 と同一（v1.4.0 公式例準拠）
+# log.path / log.name / ted セクションが無いと polad が起動時エラーで落ちる
+global:
+  pcep:
+    address: "::"
+    port: 4189
+  grpcServer:
+    address: "127.0.0.1"
+    port: 50051
+  log:
+    path: "/var/log/pola/"
+    name: "polad.log"
+  ted:
+    enable: false
+  usidMode: false

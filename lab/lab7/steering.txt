@@ -1,0 +1,4 @@
+# pathd-srv6 steering bindings (M4 lab)
+# "<vrf-name> <color>" per line: color 100 のポリシーは
+# テナントA (vrfA) のトラフィックにだけ効く。テナントB は無結線。
+vrfA 100
