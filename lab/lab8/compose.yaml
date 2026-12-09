@@ -1,0 +1,143 @@
+# M6 検証 lab（lab8）— Mac Colima profile "pcep" 上で実行
+# lab6/lab7（元の足場）・bgpls には触らない別系統。
+#
+# 構成:
+# - SR ノード r1-r3（FRR 10.7.1、IS-IS SRv6、locator 5f00:1:<n>::/48）
+#   三角トポロジ: net12 (r1-r2) / net23 (r2-r3) / net13 (r1-r3)
+# - r1 が BGP-LS スピーカーを兼ね、netctl 経由で GoBGP v4 へ LSDB を出す
+# - GoBGP v4 (gobgp) が Pola の TED 供給源（gRPC ListPath）
+# - Pola v1.4.0 (pola) は TED 有効で動かし、dynamic ポリシーを計算する
+# - pathd-srv6d は r1（ヘッドエンド）の中で動かす（シナリオが docker cp する）
+# - h1 は r1 配下のホスト（fd00:201::11）。疎通の宛先は r3 の
+#   ループバック fd00:255::3（= dynamic ポリシーの endpoint）
+services:
+  r1:
+    image: quay.io/frrouting/frr:10.7.1
+    container_name: pcep8-r1
+    hostname: r1
+    privileged: true
+    entrypoint: ["bash", "/node-entry.sh", "1"]
+    volumes:
+      - ./nodes/node-entry.sh:/node-entry.sh:ro
+      - ./nodes/daemons:/etc/frr/daemons:ro
+      - ./nodes/r1/frr.conf:/nodes/frr.conf:ro
+      - ./nodes/vtysh.conf:/etc/frr/vtysh.conf:ro
+      - ./capture:/capture
+    networks:
+      net12:
+        ipv6_address: fd00:12::1
+      net13:
+        ipv6_address: fd00:13::1
+      netctl:
+        ipv6_address: fd00:99::1
+      neth1:
+        ipv6_address: fd00:201::1
+
+  r2:
+    image: quay.io/frrouting/frr:10.7.1
+    container_name: pcep8-r2
+    hostname: r2
+    privileged: true
+    entrypoint: ["bash", "/node-entry.sh", "2"]
+    volumes:
+      - ./nodes/node-entry.sh:/node-entry.sh:ro
+      - ./nodes/daemons:/etc/frr/daemons:ro
+      - ./nodes/r2/frr.conf:/nodes/frr.conf:ro
+      - ./nodes/vtysh.conf:/etc/frr/vtysh.conf:ro
+      - ./capture:/capture
+    networks:
+      net12:
+        ipv6_address: fd00:12::2
+      net23:
+        ipv6_address: fd00:23::2
+
+  r3:
+    image: quay.io/frrouting/frr:10.7.1
+    container_name: pcep8-r3
+    hostname: r3
+    privileged: true
+    entrypoint: ["bash", "/node-entry.sh", "3"]
+    volumes:
+      - ./nodes/node-entry.sh:/node-entry.sh:ro
+      - ./nodes/daemons:/etc/frr/daemons:ro
+      - ./nodes/r3/frr.conf:/nodes/frr.conf:ro
+      - ./nodes/vtysh.conf:/etc/frr/vtysh.conf:ro
+      - ./capture:/capture
+    networks:
+      net23:
+        ipv6_address: fd00:23::3
+      net13:
+        ipv6_address: fd00:13::3
+
+  gobgp:
+    build:
+      context: ./collector
+      dockerfile: Dockerfile.gobgpv4
+    image: gobgpv4-local:latest
+    container_name: pcep8-gobgp
+    hostname: gobgp
+    volumes:
+      - ./collector/gobgpd.conf:/etc/gobgp/gobgpd.conf:ro
+      - ./capture:/capture
+    command: ["gobgpd", "-f", "/etc/gobgp/gobgpd.conf", "-l", "info"]
+    networks:
+      netctl:
+        ipv6_address: fd00:99::101
+
+  pola:
+    image: ghcr.io/nttcom/pola:latest-debug
+    container_name: pcep8-pola
+    entrypoint: ["polad", "-f", "/pola/polad.yaml"]
+    volumes:
+      - ./polad.yaml:/pola/polad.yaml:ro
+      - ./polad-usid.yaml:/pola/polad-usid.yaml:ro
+      - ./policy-dynamic.yaml:/pola/policy-dynamic.yaml:ro
+      - ./capture:/capture
+    networks:
+      netctl:
+        ipv6_address: fd00:99::102
+
+  h1:
+    image: debian:bookworm
+    container_name: pcep8-h1
+    hostname: h1
+    privileged: true
+    entrypoint: ["bash", "/host-setup8.sh"]
+    volumes:
+      - ./host-setup8.sh:/host-setup8.sh:ro
+      - ./capture:/capture
+    networks:
+      neth1:
+        ipv6_address: fd00:201::11
+
+networks:
+  net12:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:12::/64
+          gateway: fd00:12::254
+  net23:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:23::/64
+          gateway: fd00:23::254
+  net13:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:13::/64
+          gateway: fd00:13::254
+  netctl:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:99::/64
+          gateway: fd00:99::254
+  neth1:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:201::/64
+          gateway: fd00:201::254

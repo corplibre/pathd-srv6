@@ -5,7 +5,9 @@ from a Stateful PCE (Pola) over PCEP (RFC 9603) and installs them
 into the Linux kernel as seg6 steering routes, coexisting with FRR
 (which keeps owning the routing underlay).
 
-Status: M5 (full cycle + failure cases) done and verified against
+Status: MVP complete. M6 (BGP-LS/TED-fed dynamic policies and
+uSID) verified against Pola v1.4.0 in the 8-node lab (`lab/lab8/`);
+M5 (full cycle + failure cases) done and verified against
 Pola v1.4.0 in the 6-node lab (`lab/lab7/`, an extension of the
 M3 lab in `lab/lab6/`). Received SR Policies are programmed into
 the Linux kernel by the installer: H.Encaps steering routes in a

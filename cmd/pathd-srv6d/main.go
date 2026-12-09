@@ -44,7 +44,7 @@ import (
 
 // version is a placeholder until the release process is decided
 // (daemon name and publication form are pending a user decision).
-const version = "0.0.0-m5"
+const version = "0.0.0-m6"
 
 func main() {
 	var (
@@ -65,7 +65,7 @@ func main() {
 		steeringFile = flag.String("steering-file", "", "static VRF-to-color steering bindings file (\"<vrf-name> <color>\" per line); empty: all policies are steered globally")
 		locators     = flag.String("locators", "", "this node's SRv6 locator prefixes, comma-separated (own-SID filter input)")
 		encapMode    = flag.String("encap-mode", "auto", "seg6 encapsulation mode: auto (probe; selects H.Encaps, reports H.Encaps.Red installability), encap, or red (operator-selected H.Encaps.Red)")
-		outIface     = flag.String("oif", "", "egress interface installed routes are bound to (empty: no explicit device)")
+		outIface     = flag.String("oif", "", "egress interface installed routes are bound to (empty: egress resolved per policy from the route to its first segment)")
 	)
 	flag.Parse()
 

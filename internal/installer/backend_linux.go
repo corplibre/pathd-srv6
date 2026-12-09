@@ -3,6 +3,7 @@
 package installer
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -77,9 +78,9 @@ func reversedSegments(segments []netip.Addr) []net.IP {
 	return out
 }
 
-func (b *netlinkBackend) toNetlinkRoute(r Route) netlink.Route {
+func (b *netlinkBackend) toNetlinkRoute(r Route) *netlink.Route {
 	segments := reversedSegments(r.Segments)
-	return netlink.Route{
+	return &netlink.Route{
 		Family:    netlink.FAMILY_V6,
 		Dst:       toIPNet(r.Dst),
 		Table:     r.Table,
@@ -118,13 +119,73 @@ func fromNetlinkRoute(r netlink.Route) (Route, bool) {
 }
 
 func (b *netlinkBackend) AddRoute(r Route) error {
-	nr := b.toNetlinkRoute(r)
-	return netlink.RouteAdd(&nr)
+	nr, err := b.buildRoute(r)
+	if err != nil {
+		return err
+	}
+	if err := netlink.RouteAdd(nr); err != nil {
+		return fmt.Errorf("add route %s table %d: %w", r.Dst, r.Table, err)
+	}
+	return nil
 }
 
 func (b *netlinkBackend) DelRoute(r Route) error {
+	// The installed route's nexthop was resolved from the main
+	// table at installation time and cannot always be recomputed
+	// (the topology may have changed since — which is usually
+	// exactly why the route is being replaced). Identify the
+	// route to delete by (table, destination) in the kernel's own
+	// listing instead. Deleting an absent route is not an error:
+	// removal is idempotent.
+	listed, err := netlink.RouteListFiltered(netlink.FAMILY_V6,
+		&netlink.Route{Table: r.Table}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return fmt.Errorf("list routes in table %d for delete: %w", r.Table, err)
+	}
+	for i := range listed {
+		if listed[i].Dst != nil && samePrefix(listed[i].Dst, r.Dst) {
+			if err := netlink.RouteDel(&listed[i]); err != nil {
+				return fmt.Errorf("delete route %s table %d: %w", r.Dst, r.Table, err)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// buildRoute converts a model route to its netlink form, resolving
+// the egress when no fixed out-interface is configured: the route
+// to the first segment is looked up in the main table and its
+// nexthop (gateway and device) is adopted. A gateway taken from
+// the segment itself is not an option — the kernel requires a
+// directly reachable nexthop (or a device) for lightweight-tunnel
+// routes, and a remote gateway is rejected even with the onlink
+// flag (both measured). Resolution happens at installation time;
+// if the topology later changes, the installed route keeps its
+// nexthop until the policy is reinstalled (e.g. by a PCUpdate),
+// while deletion above does not depend on re-resolution.
+func (b *netlinkBackend) buildRoute(r Route) (*netlink.Route, error) {
 	nr := b.toNetlinkRoute(r)
-	return netlink.RouteDel(&nr)
+	if b.oif != 0 || len(r.Segments) == 0 {
+		return nr, nil
+	}
+	rs, err := netlink.RouteGet(net.IP(r.Segments[0].AsSlice()))
+	if err != nil {
+		return nil, fmt.Errorf("resolve egress via first segment %s: %w", r.Segments[0], err)
+	}
+	if len(rs) == 0 {
+		return nil, fmt.Errorf("resolve egress via first segment %s: no route", r.Segments[0])
+	}
+	nr.Gw = rs[0].Gw
+	nr.LinkIndex = rs[0].LinkIndex
+	return nr, nil
+}
+
+// samePrefix reports whether a listed route destination equals a
+// model destination prefix.
+func samePrefix(dst *net.IPNet, p netip.Prefix) bool {
+	ones, _ := dst.Mask.Size()
+	return dst.IP.Equal(net.IP(p.Addr().AsSlice())) && ones == p.Bits()
 }
 
 func (b *netlinkBackend) ListRoutes(table int) ([]Route, error) {
@@ -223,14 +284,54 @@ func (b *netlinkBackend) CheckVRF(name string) error {
 // again. It answers the only question feature detection asks: does
 // this kernel accept the mode at all.
 func (b *netlinkBackend) Probe(mode Mode, table int) error {
-	scratch := Route{
-		Table:    table,
-		Dst:      netip.MustParsePrefix("2001:db8::1/128"),
-		Segments: []netip.Addr{netip.MustParseAddr("2001:db8::2")},
-		Mode:     mode,
-	}
-	if err := b.AddRoute(scratch); err != nil {
+	// The scratch route cannot use the gateway form of installed
+	// routes: its documentation-prefix segment is, by construction,
+	// not reachable, and the kernel refuses a route whose gateway
+	// it cannot resolve. Bind the probe to a concrete device
+	// instead — the configured out-interface if any, else the
+	// loopback, else the first link that is up. Mode acceptance is
+	// a property of the kernel's seg6 support, not of the device.
+	idx, err := b.probeLinkIndex()
+	if err != nil {
 		return err
 	}
-	return b.DelRoute(scratch)
+	nr := netlink.Route{
+		Family:    netlink.FAMILY_V6,
+		Dst:       toIPNet(netip.MustParsePrefix("2001:db8::1/128")),
+		Table:     table,
+		LinkIndex: idx,
+		Encap: &netlink.SEG6Encap{
+			Mode:     kernelMode(mode),
+			Segments: []net.IP{net.IP(netip.MustParseAddr("2001:db8::2").AsSlice())},
+		},
+	}
+	if err := netlink.RouteAdd(&nr); err != nil {
+		return err
+	}
+	return netlink.RouteDel(&nr)
+}
+
+// probeLinkIndex picks the device a Probe route is bound to.
+func (b *netlinkBackend) probeLinkIndex() (int, error) {
+	if b.oif != 0 {
+		return b.oif, nil
+	}
+	links, err := netlink.LinkList()
+	if err != nil {
+		return 0, fmt.Errorf("list links for probe: %w", err)
+	}
+	firstUp := 0
+	for _, l := range links {
+		attrs := l.Attrs()
+		if attrs.Flags&net.FlagLoopback != 0 {
+			return attrs.Index, nil
+		}
+		if firstUp == 0 && attrs.Flags&net.FlagUp != 0 {
+			firstUp = attrs.Index
+		}
+	}
+	if firstUp != 0 {
+		return firstUp, nil
+	}
+	return 0, errors.New("no usable link for probe route")
 }

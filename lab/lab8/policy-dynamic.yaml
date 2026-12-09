@@ -1,0 +1,13 @@
+# M6 dynamic ポリシー（CSPF: IGP メトリック）
+# headend = r1 (system-id 0000.0000.0001)、endpoint = r3 (0000.0000.0003)
+# 投入: pola sr-policy add -f /pola/policy-dynamic.yaml
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:99::1"
+  headendRouterID: "0000.0000.0001"
+  endpointRouterID: "0000.0000.0003"
+  name: "M6-DYNAMIC"
+  color: 100
+  candidatePath:
+    dynamic:
+      metric: igp

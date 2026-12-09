@@ -1,0 +1,22 @@
+# Pola PCE (polad) 設定 — M6 lab8（TED 有効、uSID フェーズ）
+# polad.yaml との差は usidMode: true のみ。
+global:
+  pcep:
+    address: "::"
+    port: 4189
+  grpcServer:
+    address: "127.0.0.1"
+    port: 50051
+  log:
+    level: "debug"
+    path: "/var/log/pola/"
+    name: "polad.log"
+  ted:
+    enable: true
+    source: "gobgp"
+    asn: 65000
+  gobgp:
+    grpcClient:
+      address: "gobgp"
+      port: 50051
+  usidMode: true

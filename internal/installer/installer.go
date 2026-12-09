@@ -177,9 +177,13 @@ type Config struct {
 	// "red" (H.Encaps.Red, operator-selected).
 	Mode string
 	// OutInterface, when non-empty, names the egress interface
-	// installed routes are bound to. Some kernels reject lwtunnel
-	// routes without an output device; the lab passes its underlay
-	// interface here.
+	// installed routes are bound to. When empty, the egress is
+	// resolved per policy at installation time: the route to the
+	// policy's first segment is looked up in the main table and
+	// its nexthop adopted (see buildRoute in the Linux backend).
+	// That is the form for headends with several underlay
+	// interfaces, where no single device is the right egress for
+	// every policy.
 	OutInterface string
 }
 

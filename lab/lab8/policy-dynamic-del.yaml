@@ -1,0 +1,10 @@
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:99::1"
+  headend: "fd00:255::1"
+  endpoint: "fd00:255::3"
+  name: "M6-DYNAMIC"
+  color: 100
+  candidatePath:
+    dynamic:
+      metric: igp

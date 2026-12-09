@@ -1,0 +1,12 @@
+# GoBGP v4 コレクタ用 arm64 イメージ
+# Pola v1.4.0 の TED 収集クライアントは GoBGP v4 の gRPC API
+# (github.com/osrg/gobgp/v4 v4.10.0) を使うため、bgpls 段の v3 では
+# 対向できない。版を v4.10.0 に固定してビルドする。
+FROM golang:1.25-bookworm AS build
+RUN go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.10.0 \
+ && go install github.com/osrg/gobgp/v4/cmd/gobgp@v4.10.0
+
+FROM debian:bookworm-slim
+COPY --from=build /go/bin/gobgpd /go/bin/gobgp /usr/local/bin/
+ENTRYPOINT []
+CMD ["gobgpd", "--help"]
