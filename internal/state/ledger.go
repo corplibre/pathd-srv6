@@ -31,6 +31,14 @@ type Entry struct {
 	// policy (the D flag of RFC 8231). Only delegated policies may
 	// be updated or removed by the PCE.
 	Delegated bool
+	// Installed records whether the policy's steering routes are
+	// currently programmed in the kernel by the installer (M3). It
+	// is what the LSP operational state of PCRpt reports: a policy
+	// whose installation failed is reported down rather than up
+	// (design section 3.4). The ledger itself never touches the
+	// kernel; the handler updates this flag from the installer's
+	// outcome.
+	Installed bool
 }
 
 // Ledger is the PCC's policy ledger (MVP plan §4, milestone M2):
@@ -39,9 +47,11 @@ type Entry struct {
 // the session layer reports from during RFC 8231 state
 // synchronization.
 //
-// M2 keeps the ledger in memory only; nothing is programmed into
-// the kernel yet. Reconciliation with installed kernel routes and
-// State Timeout handling land in M3 and M5 respectively.
+// The ledger is in memory only. Since M3 the handler programs
+// entries into the kernel through the installer and mirrors the
+// outcome in Entry.Installed; reconciliation between the ledger
+// and the kernel lives in the installer (it owns the kernel side).
+// State Timeout handling lands in M5.
 //
 // A Ledger is safe for concurrent use.
 type Ledger struct {
@@ -133,6 +143,21 @@ func (l *Ledger) UpdateSegments(plspID uint32, segments []policy.Segment) (Entry
 	}
 
 	return *e, true
+}
+
+// SetInstalled records the kernel installation state of the policy
+// with the given PLSP-ID (see Entry.Installed). It returns false
+// when no such policy exists.
+func (l *Ledger) SetInstalled(plspID uint32, installed bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	e, ok := l.byPlspID[plspID]
+	if !ok {
+		return false
+	}
+	e.Installed = installed
+	return true
 }
 
 // Remove deletes the policy with the given PLSP-ID and returns its

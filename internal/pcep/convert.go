@@ -156,6 +156,18 @@ func buildReport(e state.Entry, srpID uint32, remove bool) (*wire.StateReport, e
 	if remove {
 		lsp.RFlag = true
 	}
+	// The operational state reflects kernel installation (M3): a
+	// policy whose steering routes are installed is reported up.
+	// A policy whose installation failed is reported down, which
+	// is how the report carries the error state (design section
+	// 3.4) for as long as this PCC sends no PCErr. The wire
+	// constructor defaults the O flag to up, so the down case
+	// must be written explicitly.
+	if e.Installed {
+		lsp.OFlag = 1 // operational: up (RFC 8231 section 7.3)
+	} else {
+		lsp.OFlag = 0 // operational: down
+	}
 
 	switch {
 	case p.Headend.Is6() && p.Endpoint.Is6():

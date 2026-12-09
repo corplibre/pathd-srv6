@@ -1,0 +1,19 @@
+# r1 向けポリシー v2 — 同一ポリシーの再投入で PCUpdate を起こし、
+# 経路を r3 -> r5 -> r6 へ切り替えるための版。
+# 投入想定: pola sr-policy add -f policy-r1-v2.yaml --no-sid-validate
+asn: 65000
+srPolicy:
+  pcepSessionAddr: "fd00:100::1"
+  headend: "fd00:100::1"
+  endpoint: "fd00:100::12"
+  name: m3-r1-multi
+  color: 100
+  candidatePath:
+    explicit:
+      segmentList:
+        - sid: "5f00:1:3:1::"
+          localAddr: "fd00:100::3"
+        - sid: "5f00:1:5:1::"
+          localAddr: "fd00:100::5"
+        - sid: "5f00:1:6:1::"
+          localAddr: "fd00:100::6"

@@ -47,21 +47,35 @@ func (s LedgerSource) logger() *slog.Logger {
 	return slog.Default()
 }
 
+// PolicyInstaller programs ledger changes into the kernel. It is
+// satisfied by *installer.Installer; the interface is declared here
+// so the pcep package does not depend on the installer package —
+// the two meet only in main (MVP plan §3.1).
+type PolicyInstaller interface {
+	Install(state.Entry) error
+	Remove(state.Entry) error
+}
+
 // PolicyHandler is the MessageHandler that gives PCInitiate and
-// PCUpdate their substance (MVP plan §4, milestone M2): each
-// operation is applied to the state ledger and answered with a
-// PCRpt built from the ledger's retained state.
-//
-// Kernel installation is M3. The handler stops at the ledger: a
-// policy recorded here is reported to the PCE as held by this PCC,
-// but no route is programmed yet.
+// PCUpdate their substance (MVP plan §4, milestones M2–M3): each
+// operation is applied to the state ledger, programmed into the
+// kernel through the Installer (when one is wired), and answered
+// with a PCRpt built from the ledger's retained state. The flow
+// order is fixed by the design (§3.4): installation succeeds, then
+// the policy is reported; installation fails, the partial state is
+// rolled back by the installer and the policy is reported in the
+// error state (LSP operationally down).
 type PolicyHandler struct {
 	Ledger *state.Ledger
 	// Sender delivers the answering PCRpt on the active session.
 	// It must be set before messages arrive (main wires it to the
 	// Client after construction).
 	Sender ReportSender
-	Logger *slog.Logger
+	// Installer programs ledger changes into the kernel. When nil,
+	// the handler stops at the ledger (the M2 behaviour, kept for
+	// platforms without a netlink backend and for handler tests).
+	Installer PolicyInstaller
+	Logger    *slog.Logger
 }
 
 // HandleMessage implements MessageHandler. It is called from the
@@ -96,6 +110,7 @@ func (h *PolicyHandler) handleInitiate(body []byte) {
 				"plspID", m.LSPObject.PlspID, "srpID", m.SrpObject.SrpID)
 			return
 		}
+		h.uninstall(e)
 		h.logger().Info("policy removed",
 			"plspID", e.PlspID, "policy", e.Policy.Name, "color", e.Policy.Color, "endpoint", e.Policy.Endpoint)
 		h.report(e, m.SrpObject.SrpID, true)
@@ -112,7 +127,7 @@ func (h *PolicyHandler) handleInitiate(body []byte) {
 	h.logger().Info("policy created",
 		"plspID", e.PlspID, "policy", p.Name, "color", p.Color,
 		"headend", p.Headend, "endpoint", p.Endpoint, "delegated", e.Delegated)
-	h.report(e, m.SrpObject.SrpID, false)
+	h.report(h.install(e), m.SrpObject.SrpID, false)
 }
 
 func (h *PolicyHandler) handleUpdate(body []byte) {
@@ -144,7 +159,43 @@ func (h *PolicyHandler) handleUpdate(body []byte) {
 	}
 	h.logger().Info("policy updated",
 		"plspID", e.PlspID, "policy", e.Policy.Name, "segments", len(segments))
-	h.report(e, m.SrpObject.SrpID, false)
+	h.report(h.install(e), m.SrpObject.SrpID, false)
+}
+
+// install programs an entry into the kernel through the Installer
+// (when wired) and mirrors the outcome in the ledger, so the PCRpt
+// answering the operation — and every later sync report — carries
+// the true operational state. It returns the entry as it should be
+// reported.
+func (h *PolicyHandler) install(e state.Entry) state.Entry {
+	if h.Installer == nil {
+		return e
+	}
+	if err := h.Installer.Install(e); err != nil {
+		h.logger().Error("install policy in kernel",
+			"plspID", e.PlspID, "policy", e.Policy.Name, "err", err)
+		h.Ledger.SetInstalled(e.PlspID, false)
+	} else {
+		h.Ledger.SetInstalled(e.PlspID, true)
+	}
+	if updated, ok := h.Ledger.Get(e.PlspID); ok {
+		return updated
+	}
+	return e
+}
+
+// uninstall withdraws an entry's routes from the kernel (when an
+// installer is wired). A failure is logged, not fatal: the policy
+// is already out of the ledger, and the installer's startup
+// reconciliation removes any orphan it left behind.
+func (h *PolicyHandler) uninstall(e state.Entry) {
+	if h.Installer == nil {
+		return
+	}
+	if err := h.Installer.Remove(e); err != nil {
+		h.logger().Error("remove policy from kernel",
+			"plspID", e.PlspID, "policy", e.Policy.Name, "err", err)
+	}
 }
 
 // report builds the PCRpt answering an operation and sends it on
